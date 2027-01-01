@@ -1,550 +1,104 @@
-import 'dotenv/config';
-import { installFeatures, featureIndexes, locationValue } from './features.js';
-import http from 'node:http';
-import fs from 'node:fs';
-import { createHash, timingSafeEqual } from 'node:crypto';
-import { pathToFileURL } from 'node:url';
-import { isIP } from 'node:net';
-import express from 'express';
-import cors from 'cors';
-import helmet from 'helmet';
-import sharp from 'sharp';
-import { MongoClient, ObjectId } from 'mongodb';
-import { cert, initializeApp } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
-import { WebSocketServer, WebSocket } from 'ws';
-import { HttpError, fail, text, username, id, clientId, publicUser, publicMessage, originList, limiter } from './policy.js';
-import { v2 as cloudinary } from 'cloudinary';
-
-// Signal viewer list and private replies. Replies expire with their Signal.
-function installSignalReplies({ app, db, broadcast, features }) {
-  const signals = db.collection('signals'), replies = db.collection('signalReplies'), users = db.collection('users');
-  const allow = limiter(30, 60000);
-  replies.createIndex({ signalId: 1, createdAt: 1 }).catch(() => {});
-  replies.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }).catch(() => {});
-
-  async function open(req) {
-    const row = await signals.findOne({ _id: new ObjectId(id(req.params.signalId)), viewerIds: req.uid, expiresAt: { $gt: new Date() } });
-    if (!row) fail(404, 'signal_unavailable', 'This Signal is unavailable.');
-    return row;
-  }
-  const names = async ids => new Map((await users.find({ _id: { $in: ids } }).toArray()).map(u => [u._id, { id: u._id, name: u.name, username: u.username }]));
-  // The owner sees every thread; anyone else sees only their own.
-  const mine = (row, uid) => ({ signalId: String(row._id), ...(row.ownerId === uid ? {} : { threadId: uid }) });
-
-  app.get('/api/v1/signals/:signalId/viewers', async (req, res) => {
-    const row = await open(req);
-    if (row.ownerId !== req.uid) fail(403, 'forbidden', 'Only the owner can see viewers.');
-    const people = await names(row.seenBy || []);
-    res.json({ viewers: (row.seenBy || []).map(u => people.get(u)).filter(Boolean) });
-  });
-  app.get('/api/v1/signals/:signalId/replies', async (req, res) => {
-    const row = await open(req);
-    const list = await replies.find(mine(row, req.uid)).sort({ createdAt: 1 }).limit(200).toArray();
-    const people = await names(list.map(r => r.senderId));
-    res.json({ replies: list.map(r => ({ id: String(r._id), threadId: r.threadId, senderId: r.senderId, name: people.get(r.senderId)?.name || 'LOLAN user', text: r.text, audio: Boolean(r.attachment), createdAt: r.createdAt })) });
-  });
-  app.post('/api/v1/signals/:signalId/replies', async (req, res) => {
-    if (!allow(req.uid)) fail(429, 'slow_down', 'Please wait a moment.');
-    const row = await open(req);
-    const owner = row.ownerId === req.uid;
-    const threadId = owner ? text(req.body?.threadId, 'Recipient', 128) : req.uid;
-    if (owner && !await replies.findOne({ signalId: String(row._id), threadId })) fail(422, 'no_thread', 'Choose a reply to answer.');
-    const other = owner ? threadId : row.ownerId;
-    if (await db.collection('blocks').findOne({ $or: [{ ownerId: req.uid, userId: other }, { ownerId: other, userId: req.uid }] })) fail(403, 'blocked', 'You can’t reply to this person.');
-    const attachment = await features.attachment(req.uid, req.body?.attachmentId);
-    if (attachment && attachment.kind !== 'audio') fail(422, 'invalid_reply', 'Only voice replies can be attached.');
-    const content = text(req.body?.text || '', 'Reply', 500, 0);
-    if (!content && !attachment) fail(422, 'empty_reply', 'Write a reply.');
-    await replies.insertOne({ signalId: String(row._id), threadId, senderId: req.uid, text: content, attachment, createdAt: new Date(), expiresAt: row.expiresAt });
-    await features.retain(attachment, row.expiresAt);
-    broadcast([row.ownerId, threadId], { type: 'signals.reply', signalId: String(row._id) });
-    features.push([other], { title: 'New Signal reply', body: 'Open LOLAN to read it.', path: '/#/signals' }).catch(() => {});
-    res.status(201).json({ ok: true });
-  });
-  app.get('/api/v1/signals/:signalId/replies/:replyId/audio', async (req, res) => {
-    const row = await open(req);
-    const reply = await replies.findOne({ ...mine(row, req.uid), _id: new ObjectId(id(req.params.replyId)) });
-    const file = reply?.attachment && await db.collection('uploads').findOne({ _id: new ObjectId(reply.attachment.id) });
-    if (!file) fail(404, 'media_unavailable', 'Media unavailable.');
-    res.json({ url: cloudinary.url(file.publicId, { secure: true, sign_url: true, type: 'authenticated', resource_type: file.resourceType, format: file.format || undefined }) });
-  });
+import http from 'node:http'
+import crypto from 'node:crypto'
+import {readFileSync} from 'node:fs'
+const env=process.env
+// No account variables needed. The password is made from LOLAN_ADMIN_KEY (same after every restart)
+// and shown in the private Render logs. Without that key, a new random one is made at each start.
+const derive=label=>env.LOLAN_ADMIN_KEY?crypto.createHmac('sha256',env.LOLAN_ADMIN_KEY).update(label).digest('base64url'):crypto.randomBytes(32).toString('base64url')
+const SECRET=derive('session')
+const ADMINS=[{email:'venolab@gmail.com',password:derive('login').slice(0,20),apps:['*']}]
+console.log(`Dashboard login: ${ADMINS[0].email}  password: ${ADMINS[0].password}`)
+const page=readFileSync(new URL('./index.html',import.meta.url))
+const SITES={vidroom:'https://vidroom-cinema.netlify.app',lolan:'https://v3nolab.github.io/lolan-test',streamnet:'https://streamnt.netlify.app'}
+const EXTRA=JSON.parse(env.EXTRA_APPS||'[]');for(const a of EXTRA) SITES[a.id]=a.url
+const sent=[], log=[], fails=new Map()
+const record=(who,what)=>{const e={at:new Date().toISOString(),who,what};log.unshift(e);log.length=Math.min(log.length,500);console.log(JSON.stringify(e))}
+const hash=s=>crypto.createHash('sha256').update(String(s)).digest()
+const sign=s=>crypto.createHmac('sha256',SECRET).update(s).digest('base64url')
+const token=email=>{const p=Buffer.from(JSON.stringify({email,exp:Date.now()+36e5})).toString('base64url');return p+'.'+sign(p)}
+function who(req){
+ const [p,s]=(req.headers.authorization||'').replace('Bearer ','').split('.')
+ if(!p||!s||!crypto.timingSafeEqual(hash(s),hash(sign(p)))) return null
+ const {email,exp}=JSON.parse(Buffer.from(p,'base64url'))
+ return exp>Date.now()?ADMINS.find(a=>a.email===email):null
 }
-
-
-export async function ensureIndexes(db) {
-  await Promise.all([
-    db.collection('users').createIndex({ username: 1 }, { unique: true }),
-    db.collection('contacts').createIndex({ ownerId: 1, userId: 1 }, { unique: true }),
-    db.collection('chats').createIndex({ directKey: 1 }, { unique: true, partialFilterExpression: { kind: 'direct' } }),
-    db.collection('chats').createIndex({ memberIds: 1, updatedAt: -1 }),
-    db.collection('messages').createIndex({ chatId: 1, _id: -1 }),
-    db.collection('messages').createIndex({ chatId: 1, senderId: 1, clientMessageId: 1 }, { unique: true }),
-    db.collection('readStates').createIndex({ chatId: 1, userId: 1 }, { unique: true })
-  ]);
+const can=(a,id)=>a.apps.includes('*')||a.apps.includes(id)
+const conf=id=>{const url=env[id.toUpperCase().replaceAll('-','_')+'_API_URL'],key=env[id.toUpperCase().replaceAll('-','_')+'_ADMIN_KEY'];return url&&key?{url:url.replace(/\/$/,''),key}:null}
+async function call(id,path,method='GET',body){
+ const c=conf(id)
+ const r=await fetch(c.url+'/veno'+path,{method,body:body&&JSON.stringify(body),headers:{'x-veno-key':c.key,'content-type':'application/json'},signal:AbortSignal.timeout(60000)})
+ if(r.status===404&&path==='/reports') return []
+ if(!r.ok) throw new Error(`${id} returned ${r.status}`)
+ return r.json()
 }
-
-// Dependencies are injected solely for automated boundary checks; the actual
-// entry point below always supplies Firebase Admin and a connected MongoDB.
-export function createService({ db, auth, allowedOrigins }) {
-  const users = db.collection('users');
-  const contacts = db.collection('contacts');
-  const chats = db.collection('chats');
-  const messages = db.collection('messages');
-  const avatars = db.collection('avatars');
-  const readStates = db.collection('readStates');
-  const sessions = new Map();
-  const allowIp = limiter(240, 60000);
-  const allowUser = limiter(240, 60000);
-  const allowWrite = limiter(60, 60000);
-  const allowUpgrade = limiter(30, 60000);
-  const app = express();
-  app.disable('x-powered-by');
-  app.set('trust proxy', 1); // One Render ingress. Revisit when adding proxies.
-  app.use(helmet());
-  app.use((req, res, next) => {
-    const origin = req.get('origin');
-    if (origin && !allowedOrigins.has(origin)) return next(new HttpError(403, 'origin_not_allowed', 'This site is not allowed to access LOLAN.'));
-    next();
-  });
-  app.use(cors({ origin: [...allowedOrigins], credentials: false, methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'], allowedHeaders: ['Authorization', 'Content-Type'] }));
-  app.use((req, res, next) => {
-    res.set('Cache-Control', 'no-store');
-    if (req.path !== '/health' && !allowIp(req.ip)) return next(new HttpError(429, 'rate_limited', 'Too many requests. Try again in a minute.'));
-    next();
-  });
-  app.use(express.json({ limit: '32kb' }));
-  app.get('/health', async (req, res) => {
-    try { await db.command({ ping: 1 }); res.json({ ok: true, service: 'lolan-chat', version: '0.4.0' }); }
-    catch { res.status(503).json({ ok: false, service: 'lolan-chat' }); }
-  });
-
-  async function verified(token) {
-    if (typeof token !== 'string' || token.length < 20 || token.length > 8192) fail(401, 'sign_in_required', 'Sign in to continue.');
-    let claims;
-    try { claims = await auth.verifyIdToken(token, true); }
-    catch { fail(401, 'session_expired', 'Your session expired. Sign in again.'); }
-    const provider = claims.firebase?.sign_in_provider;
-    const validIdentity = provider === 'phone'
-      ? typeof claims.phone_number === 'string' && claims.phone_number.length >= 8
-      : provider === 'password'
-        ? typeof claims.email === 'string' && claims.email.includes('@')
-        : provider === 'google.com'
-          ? claims.email_verified === true && typeof claims.email === 'string'
-          : false;
-    if (!claims.uid || !validIdentity) fail(401, 'provider_not_allowed', 'Use Google, email/password or phone sign-in.');
-    return claims;
+const reachable=url=>fetch(url,{signal:AbortSignal.timeout(8000)}).then(r=>r.ok,()=>false)
+const send=(res,code,body)=>{res.writeHead(code,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify(body))}
+const read=async req=>{let raw='';for await(const c of req){raw+=c;if(raw.length>5000) throw new Error('Body too large')}return JSON.parse(raw)}
+async function handle(req,res){
+ const u=new URL(req.url,'http://x'), path=u.pathname
+ if(!path.startsWith('/api/')){res.writeHead(200,{'content-type':'text/html; charset=utf-8','x-frame-options':'DENY'});return res.end(page)}
+ if(path==='/api/login'&&req.method==='POST'){
+  const {email,password}=await read(req)
+  const f=fails.get(email)
+  if(f&&f.n>=5&&Date.now()-f.t<9e5) return send(res,429,{error:'Too many attempts. Wait 15 minutes.'})
+  const a=ADMINS.find(a=>a.email===email)
+  if(!a||!crypto.timingSafeEqual(hash(password),hash(a.password))){
+   if(a) fails.set(email,{n:f&&Date.now()-f.t<9e5?f.n+1:1,t:Date.now()})
+   return send(res,401,{error:'Wrong email or password.'})
   }
-
-  app.use('/api/v1', async (req, res, next) => {
-    const header = req.get('authorization') || '';
-    req.claims = await verified(header.startsWith('Bearer ') ? header.slice(7) : '');
-    req.uid = req.claims.uid; // Never trust a user ID from query/body/header.
-    if (!allowUser(req.uid)) fail(429, 'rate_limited', 'Too many requests. Try again in a minute.');
-    next();
-  });
-
-  app.get('/api/v1/me', async (req, res) => res.json({ user: publicUser(await users.findOne({ _id: req.uid })) }));
-  app.get('/api/v1/usernames/:username', async (req, res) => {
-    const candidate = username(req.params.username);
-    res.json({ username: candidate, available: !(await users.findOne({ username: candidate }, { projection: { _id: 1 } })) });
-  });
-  app.post('/api/v1/me', async (req, res) => {
-    const profile = {
-      _id: req.uid, username: username(req.body?.username),
-      name: text(req.body?.name, 'Display name', 60), bio: text(req.body?.bio || '', 'Bio', 240, 0),
-      createdAt: new Date(), updatedAt: new Date()
-    };
-    try { await users.insertOne(profile); }
-    catch (error) {
-      if (error.code !== 11000) throw error;
-      if (await users.findOne({ _id: req.uid })) fail(409, 'profile_exists', 'Your profile already exists. Reload to open it.');
-      fail(409, 'username_taken', 'That username has just been taken. Choose another.');
-    }
-    res.status(201).json({ user: publicUser(profile) });
-  });
-
-  app.use('/api/v1', async (req, res, next) => {
-    req.profile = await users.findOne({ _id: req.uid });
-    if (!req.profile) fail(403, 'profile_required', 'Finish setting up your LOLAN profile.');
-    next();
-  });
-  const features = installFeatures({ app, db, member, broadcast, sessions });
-  installSignalReplies({ app, db, broadcast, features });
-  installVeno({ app, db, auth, features, sessions });
-  app.patch('/api/v1/me', async (req, res) => {
-    const name = text(req.body?.name, 'Display name', 60);
-    const bio = text(req.body?.bio || '', 'Bio', 240, 0);
-    const updated = await users.findOneAndUpdate({ _id: req.uid }, { $set: { name, bio, updatedAt: new Date() } }, { returnDocument: 'after' });
-    res.json({ user: publicUser(updated) });
-  });
-  app.put('/api/v1/me/avatar', express.raw({ type: ['image/jpeg', 'image/png', 'image/webp'], limit: '512kb' }), async (req, res) => {
-    if (!Buffer.isBuffer(req.body) || !req.body.length) fail(422, 'invalid_photo', 'Choose a JPEG, PNG or WebP photo.');
-    let photo;
-    try { photo = await sharp(req.body, { limitInputPixels: 16000000 }).rotate().resize(256, 256, { fit: 'cover' }).jpeg({ quality: 82 }).toBuffer(); }
-    catch { fail(422, 'invalid_photo', 'That image could not be read. Choose another photo.'); }
-    await avatars.updateOne({ _id: req.uid }, { $set: { bytes: photo } }, { upsert: true });
-    const updated = await users.findOneAndUpdate({ _id: req.uid }, { $set: { avatarVersion: Date.now(), updatedAt: new Date() } }, { returnDocument: 'after' });
-    res.json({ user: publicUser(updated) });
-  });
-  app.get('/api/v1/avatars/:userId', async (req, res) => {
-    const record = await avatars.findOne({ _id: text(req.params.userId, 'User', 128) }, { promoteBuffers: true });
-    if (!record) fail(404, 'not_found', 'Profile photo unavailable.');
-    res.type('image/jpeg').send(Buffer.from(record.bytes));
-  });
-  app.get('/api/v1/users', async (req, res) => {
-    const query = text(req.query.q, 'Search', 24, 2).replace(/^@/, '').toLowerCase();
-    if (!/^[a-z0-9_]{2,24}$/.test(query)) fail(422, 'invalid_search', 'Search using a LOLAN username.');
-    const found = await users.find({ username: { $regex: `^${query}` }, _id: { $ne: req.uid } }).sort({ username: 1 }).limit(20).toArray();
-    res.json({ users: found.map(publicUser) });
-  });
-  app.get('/api/v1/contacts', async (req, res) => {
-    const saved = await contacts.find({ ownerId: req.uid }).limit(500).toArray();
-    const found = await users.find({ _id: { $in: saved.map(item => item.userId) } }).sort({ username: 1 }).toArray();
-    res.json({ users: found.map(publicUser) });
-  });
-  app.put('/api/v1/contacts/:userId', async (req, res) => {
-    const userId = text(req.params.userId, 'User', 128);
-    if (userId === req.uid || !(await users.findOne({ _id: userId }))) fail(404, 'not_found', 'LOLAN user not found.');
-    try { await contacts.updateOne({ ownerId: req.uid, userId }, { $setOnInsert: { ownerId: req.uid, userId, createdAt: new Date() } }, { upsert: true }); }
-    catch (error) { if (error.code !== 11000) throw error; }
-    res.json({ saved: true });
-  });
-  app.delete('/api/v1/contacts/:userId', async (req, res) => {
-    await contacts.deleteOne({ ownerId: req.uid, userId: text(req.params.userId, 'User', 128) });
-    res.json({ saved: false });
-  });
-
-  async function member(chatId, uid) {
-    const chat = await chats.findOne({ _id: new ObjectId(id(chatId)), memberIds: uid });
-    if (!chat) fail(404, 'chat_not_found', 'Conversation unavailable.');
-    return chat;
-  }
-  function broadcast(memberIds, event) {
-    const payload = JSON.stringify(event);
-    for (const uid of memberIds) for (const socket of sessions.get(uid) || []) {
-      if (socket.readyState !== WebSocket.OPEN) continue;
-      if (socket.bufferedAmount > 1024 * 1024) { socket.close(1013, 'Slow connection'); continue; }
-      socket.send(payload);
-    }
-  }
-  async function presenceChanged(uid) {
-    try {
-      const related = await chats.find({memberIds:uid}).limit(100).toArray();
-      const peers = [...new Set(related.flatMap(c => c.memberIds))].filter(other => other !== uid);
-      broadcast(peers, {type:'presence.changed',userId:uid,online:Boolean(sessions.get(uid)?.size)});
-    } catch { /* HTTP presence refresh remains available. */ }
-  }
-  async function chatView(chat, uid) {
-    const last = await messages.findOne({ chatId: chat._id, hiddenFor: { $ne: uid } }, { sort: { _id: -1 } });
-    const read = await readStates.findOne({ chatId: chat._id, userId: uid });
-    const unreadFilter = { chatId: chat._id, senderId: { $ne: uid }, hiddenFor: { $ne: uid } };
-    if (read?.messageId) unreadFilter._id = { $gt: read.messageId };
-    const unread = await messages.countDocuments(unreadFilter, { limit: 100 });
-    return { id: String(chat._id), kind: chat.kind, memberIds: chat.memberIds, name: chat.name || null, updatedAt: chat.updatedAt.toISOString(), lastMessage: last ? publicMessage(last) : null, unread };
-  }
-  app.get('/api/v1/chats', async (req, res) => {
-    const found = await chats.find({ memberIds: req.uid }).sort({ updatedAt: -1 }).limit(100).toArray();
-    const memberIds = [...new Set(found.flatMap(chat => chat.memberIds))];
-    const peers = await users.find({ _id: { $in: memberIds } }).toArray();
-    res.json({ chats: await Promise.all(found.map(chat => chatView(chat, req.uid))), users: peers.map(publicUser) });
-  });
-  app.post('/api/v1/chats/direct', async (req, res) => {
-    const other = text(req.body?.userId, 'Recipient', 128);
-    if (other === req.uid || !(await users.findOne({ _id: other }))) fail(404, 'recipient_not_found', 'LOLAN user not found.');
-    const memberIds = [req.uid, other].sort();
-    const directKey = createHash('sha256').update(JSON.stringify(memberIds)).digest('hex');
-    let chat = await chats.findOne({ kind: 'direct', directKey });
-    if (!chat) {
-      const candidate = { _id: new ObjectId(), kind: 'direct', directKey, memberIds, createdAt: new Date(), updatedAt: new Date() };
-      try { await chats.insertOne(candidate); chat = candidate; }
-      catch (error) { if (error.code !== 11000) throw error; chat = await chats.findOne({ kind: 'direct', directKey }); }
-    }
-    const peers = await users.find({ _id: { $in: memberIds } }).toArray();
-    broadcast(memberIds, { type: 'chats.changed' });
-    res.json({ chat: await chatView(chat, req.uid), users: peers.map(publicUser) });
-  });
-  app.get('/api/v1/chats/:chatId/messages', async (req, res) => {
-    const chat = await member(req.params.chatId, req.uid);
-    const filter = { chatId: chat._id, hiddenFor: { $ne: req.uid } };
-    if (req.query.before) filter._id = { $lt: new ObjectId(id(req.query.before)) };
-    const found = await messages.find(filter).sort({ _id: -1 }).limit(51).toArray();
-    const hasMore = found.length > 50; const page = found.slice(0, 50);
-    res.json({ messages: page.reverse().map(publicMessage), before: hasMore ? String(page[0]._id) : null });
-  });
-  app.post('/api/v1/chats/:chatId/messages', async (req, res) => {
-    if (!allowWrite(req.uid)) fail(429, 'slow_down', 'Please wait before sending more messages.');
-    const chat = await member(req.params.chatId, req.uid);
-    const content = text(req.body?.text || '', 'Message', 4000, 0);
-    const attachment = await features.attachment(req.uid, req.body?.attachmentId);
-    const location = locationValue(req.body?.location);
-    if (!content && !attachment && !location) fail(422, 'empty_message', 'Add text, media or a location.');
-    const nonce = clientId(req.body?.clientMessageId);
-    let replyTo = null;
-    if (req.body?.replyId) {
-      const reply = await messages.findOne({ _id: new ObjectId(id(req.body.replyId)), chatId: chat._id, hiddenFor: { $ne: req.uid } });
-      if (!reply) fail(422, 'reply_unavailable', 'The message you are replying to is unavailable.');
-      const author = await users.findOne({ _id: reply.senderId });
-      replyTo = { id: String(reply._id), username: author?.username || 'user', text: reply.deleted ? 'Message deleted' : reply.text.slice(0, 240) };
-    }
-    const signalReply = await features.signalContext(req.uid, req.body?.signalId, chat);
-    const candidate = { signalReply, _id: new ObjectId(), chatId: chat._id, senderId: req.uid, clientMessageId: nonce, text: content, attachment, location, createdAt: new Date(), replyTo, hiddenFor: [], reactions: [] };
-    let item = candidate; let inserted = true;
-    try { await messages.insertOne(candidate); }
-    catch (error) {
-      if (error.code !== 11000) throw error;
-      inserted = false;
-      item = await messages.findOne({ chatId: chat._id, senderId: req.uid, clientMessageId: nonce });
-      if (!item) throw error;
-      // Retries use the same nonce. The previous server result wins, even if
-      // the message has since been edited or deleted on another device.
-    }
-    await chats.updateOne({ _id: chat._id }, { $max: { updatedAt: item.createdAt } });
-    if (inserted) { await features.retain(attachment); features.push(chat.memberIds.filter(uid => uid !== req.uid), {title:'New LOLAN message',body:'Open LOLAN to read your message.',path:`/#/chats/${chat._id}`}).catch(() => {}); }
-    if (inserted) broadcast(chat.memberIds, { type: 'message.created', chatId: String(chat._id), message: publicMessage(item) });
-    res.status(inserted ? 201 : 200).json({ message: publicMessage(item) });
-  });
-  app.patch('/api/v1/chats/:chatId/messages/:messageId', async (req, res) => {
-    const chat = await member(req.params.chatId, req.uid);
-    const value = text(req.body?.text, 'Message', 4000);
-    const result = await messages.findOneAndUpdate({ _id: new ObjectId(id(req.params.messageId)), chatId: chat._id, senderId: req.uid, deleted: { $ne: true }, hiddenFor: { $ne: req.uid } }, { $set: { text: value, edited: true }, $inc: { revision: 1 } }, { returnDocument: 'after' });
-    if (!result) fail(403, 'edit_not_allowed', 'Only the sender can edit an available message.');
-    broadcast(chat.memberIds.filter(uid => !result.hiddenFor?.includes(uid)), { type: 'message.updated', chatId: String(chat._id), message: publicMessage(result) });
-    res.json({ message: publicMessage(result) });
-  });
-  app.delete('/api/v1/chats/:chatId/messages/:messageId', async (req, res) => {
-    const chat = await member(req.params.chatId, req.uid);
-    const messageId = new ObjectId(id(req.params.messageId));
-    if (req.query.scope === 'me') {
-      const result = await messages.updateOne({ _id: messageId, chatId: chat._id }, { $addToSet: { hiddenFor: req.uid } });
-      if (!result.matchedCount) fail(404, 'message_not_found', 'Message unavailable.');
-      broadcast([req.uid], { type: 'message.hidden', chatId: String(chat._id), messageId: String(messageId) });
-      return res.json({ hidden: true });
-    }
-    if (req.query.scope !== 'everyone') fail(422, 'invalid_scope', 'Choose who to delete the message for.');
-    const result = await messages.findOneAndUpdate({ _id: messageId, chatId: chat._id, senderId: req.uid }, { $set: { text: '', deleted: true, reactions: [], replyTo: null }, $inc: { revision: 1 } }, { returnDocument: 'after' });
-    if (!result) fail(403, 'delete_not_allowed', 'Only the sender can delete this message for everyone.');
-    broadcast(chat.memberIds.filter(uid => !result.hiddenFor?.includes(uid)), { type: 'message.updated', chatId: String(chat._id), message: publicMessage(result) });
-    res.json({ message: publicMessage(result) });
-  });
-  app.put('/api/v1/chats/:chatId/messages/:messageId/reaction', async (req, res) => {
-    const chat = await member(req.params.chatId, req.uid);
-    const emoji = req.body?.emoji;
-    if (!['', '👍', '❤️', '😂', '👏', '😮', '😢'].includes(emoji)) fail(422, 'invalid_reaction', 'Choose a supported reaction.');
-    const filtered = { $filter: { input: { $ifNull: ['$reactions', []] }, as: 'reaction', cond: { $ne: ['$$reaction.userId', { $literal: req.uid }] } } };
-    const result = await messages.findOneAndUpdate({ _id: new ObjectId(id(req.params.messageId)), chatId: chat._id, deleted: { $ne: true }, hiddenFor: { $ne: req.uid } }, [{ $set: { reactions: { $concatArrays: [filtered, { $literal: emoji ? [{ userId: req.uid, emoji }] : [] }] }, revision: { $add: [{ $ifNull: ['$revision', 0] }, 1] } } }], { returnDocument: 'after' });
-    if (!result) fail(404, 'message_not_found', 'Message unavailable.');
-    broadcast(chat.memberIds.filter(uid => !result.hiddenFor?.includes(uid)), { type: 'message.updated', chatId: String(chat._id), message: publicMessage(result) });
-    res.json({ message: publicMessage(result) });
-  });
-  app.put('/api/v1/chats/:chatId/read', async (req, res) => {
-    const chat = await member(req.params.chatId, req.uid);
-    const seen = new ObjectId(id(req.body?.messageId));
-    if (!(await messages.findOne({ _id: seen, chatId: chat._id }))) fail(422, 'invalid_read_position', 'Message unavailable.');
-    try { await readStates.updateOne({ chatId: chat._id, userId: req.uid }, { $max: { messageId: seen } }, { upsert: true }); }
-    catch (error) { if (error.code !== 11000) throw error; await readStates.updateOne({ chatId: chat._id, userId: req.uid }, { $max: { messageId: seen } }); }
-    broadcast([req.uid], { type: 'chats.read', chatId: String(chat._id) });
-    res.json({ read: true });
-  });
-
-  app.use((req, res) => res.status(404).json({ error: { code: 'not_found', message: 'Endpoint not found.' } }));
-  app.use((error, req, res, next) => {
-    if (res.headersSent) return next(error);
-    let status = error instanceof HttpError ? error.status : 500;
-    let code = error instanceof HttpError ? error.code : 'server_error';
-    let message = error instanceof HttpError ? error.message : 'LOLAN could not complete that request. Please retry.';
-    if (error.type === 'entity.too.large') { status = 413; code = 'too_large'; message = 'That upload is too large.'; }
-    if (error.type === 'entity.parse.failed') { status = 400; code = 'invalid_json'; message = 'Invalid request format.'; }
-    if (status === 500) console.error('Request failed', { name: error.name, code: error.code || 'internal' });
-    if (status === 500 && req.path.includes('/uploads')) console.error('Upload failed:', error.http_code || '', String(error.message || '').slice(0, 200));
-    // Do not return token, database URI, stack traces or Firebase internals.
-    res.status(status).json({ error: { code, message } });
-  });
-
-  const server = http.createServer(app);
-  server.requestTimeout = 30000;
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 16384, perMessageDeflate: false });
-  server.on('upgrade', (req, socket, head) => {
-    let url;
-    try { url = new URL(req.url, 'http://localhost'); } catch { socket.destroy(); return; }
-    // Match the one trusted Render ingress used by Express above. Use the
-    // nearest forwarded address, not arbitrary earlier client-supplied entries.
-    const forwarded = typeof req.headers['x-forwarded-for'] === 'string' ? req.headers['x-forwarded-for'].split(',').at(-1).trim() : '';
-    const address = isIP(forwarded) ? forwarded : req.socket.remoteAddress;
-    if (url.pathname !== '/ws' || !allowedOrigins.has(req.headers.origin) || !allowUpgrade(address) || wss.clients.size >= 500) { socket.destroy(); return; }
-    // No token in URLs or logs. Authenticate in the first frame over WSS.
-    wss.handleUpgrade(req, socket, head, client => wss.emit('connection', client));
-  });
-  wss.on('connection', socket => {
-    let checking = false;
-    let expiresTimer;
-    let busy = false;
-    socket.alive = true;
-    let eventWindow = Date.now();
-    let eventCount = 0;
-    const authTimeout = setTimeout(() => socket.close(4001, 'Authentication required'), 10000);
-    authTimeout.unref?.();
-    socket.on('pong', () => { socket.alive = true; });
-    socket.on('error', () => {});
-    socket.on('close', () => {
-      clearTimeout(authTimeout); clearTimeout(expiresTimer);
-      const active = sessions.get(socket.uid);
-      active?.delete(socket);
-      if (active?.size === 0) sessions.delete(socket.uid);
-      presenceChanged(socket.uid);
-    });
-    socket.on('message', async raw => {
-      if (Date.now() - eventWindow >= 60000) { eventWindow = Date.now(); eventCount = 0; }
-      if (++eventCount > 60) { socket.close(1008, 'Too many events'); return; }
-      let event;
-      try { event = JSON.parse(raw.toString()); } catch { socket.close(1008, 'Invalid event'); return; }
-      if (!event || typeof event !== 'object' || Array.isArray(event)) { socket.close(1008, 'Invalid event'); return; }
-      try {
-        if (!socket.uid) {
-          if (checking || event.type !== 'auth') { socket.close(4001, 'Authentication required'); return; }
-          checking = true;
-          const claims = await verified(event.token);
-          if (!(await users.findOne({ _id: claims.uid }))) { socket.close(4003, 'Profile required'); return; }
-          if (socket.readyState !== WebSocket.OPEN) return;
-          const active = sessions.get(claims.uid) || new Set();
-          if (active.size >= 6) { socket.close(4008, 'Too many sessions'); return; }
-          socket.uid = claims.uid; active.add(socket); sessions.set(claims.uid, active);
-          clearTimeout(authTimeout);
-          expiresTimer = setTimeout(() => socket.close(4001, 'Refresh session'), Math.max(1000, claims.exp * 1000 - Date.now()));
-          expiresTimer.unref?.();
-          socket.send(JSON.stringify({ type: 'ready', userId: socket.uid }));
-          presenceChanged(socket.uid);
-          return;
-        }
-        if (event.type !== 'typing' || busy) return;
-        busy = true;
-        const chat = await member(event.chatId, socket.uid);
-        broadcast(chat.memberIds.filter(uid => uid !== socket.uid), { type: 'typing', chatId: String(chat._id), userId: socket.uid, active: event.active === true });
-      } catch (error) {
-        if (!socket.uid) socket.close(4001, 'Authentication failed');
-        else if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'error', code: error instanceof HttpError ? error.code : 'event_failed' }));
-      } finally { busy = false; }
-    });
-  });
-  const heartbeat = setInterval(() => {
-    for (const socket of wss.clients) {
-      if (socket.readyState !== WebSocket.OPEN) continue;
-      if (!socket.alive) { socket.terminate(); continue; }
-      socket.alive = false; socket.ping();
-    }
-  }, 30000);
-  heartbeat.unref?.();
-
-  async function close() {
-    features.close();
-    clearInterval(heartbeat);
-    for (const allowed of [allowIp, allowUser, allowWrite, allowUpgrade]) allowed.close();
-    for (const socket of wss.clients) socket.terminate();
-    await new Promise(resolve => wss.close(resolve));
-    if (server.listening) { server.closeIdleConnections(); await new Promise(resolve => server.close(resolve)); }
-  }
-  return { server, close };
+  fails.delete(email);record(email,'Signed in');return send(res,200,{token:token(email)})
+ }
+ const me=who(req)
+ if(!me) return send(res,401,{error:'Sign in required.'})
+ const mine=Object.keys(SITES).filter(id=>can(me,id))
+ if(path==='/api/me') return send(res,200,{email:me.email,apps:me.apps,extra:EXTRA})
+ if(path==='/api/logs') return send(res,200,me.apps.includes('*')?log:log.filter(e=>e.who===me.email))
+ if(path==='/api/admins') return me.apps.includes('*')?send(res,200,ADMINS.map(a=>({email:a.email,apps:a.apps.join(', ')}))):send(res,403,{error:'Super administrators only.'})
+ if(path==='/api/reports'){
+  const ids=mine.filter(id=>conf(id)&&(!u.searchParams.get('app')||u.searchParams.get('app')===id))
+  if(!ids.length) return send(res,503,{error:'No application is connected for this view yet.'})
+  return send(res,200,(await Promise.all(ids.map(async id=>(await call(id,'/reports')).map(x=>({...x,app:id}))))).flat())
+ }
+ if(path==='/api/notifications'){
+  if(req.method!=='POST') return send(res,200,sent.filter(n=>mine.includes(n.app)))
+  const {app,title,message,userIds}=await read(req)
+  if(!mine.includes(app)||!title||!message) return send(res,400,{error:'Choose an application and write a title and message.'})
+  if(!conf(app)) return send(res,503,{error:'Application not connected.'})
+  await call(app,'/notifications','POST',{title,message,userIds})
+  sent.unshift({at:new Date().toISOString(),app,title,to:userIds?.length?userIds.join(', '):'Everyone'});record(me.email,`Sent "${title}" to ${app}`)
+  return send(res,200,{ok:true})
+ }
+ const d=path.match(/^\/api\/apps\/([\w-]+)\/data\/([a-z-]+)$/)
+ if(d){
+  if(!mine.includes(d[1])) return send(res,403,{error:'You cannot view this application.'})
+  if(!conf(d[1])) return send(res,503,{error:'Application not connected.'})
+  return send(res,200,await call(d[1],'/data/'+d[2]))
+ }
+ const rr=path.match(/^\/api\/apps\/([\w-]+)\/reports\/([^/]+)\/resolve$/)
+ if(rr&&req.method==='POST'){
+  if(!mine.includes(rr[1])||!conf(rr[1])) return send(res,403,{error:'Not allowed.'})
+  await call(rr[1],`/reports/${rr[2]}/resolve`,'POST');record(me.email,`Resolved a report in ${rr[1]}`);return send(res,200,{ok:true})
+ }
+ if(path==='/api/stats') return send(res,200,await Promise.all(mine.map(async id=>{
+  const online=await reachable(SITES[id])
+  const s=conf(id)?await call(id,'/stats').catch(()=>({})):{}
+  return {id,online,connected:!!conf(id),users:s.users??null,active:s.active??null,activity:s.activity??null,checkedAt:new Date().toISOString()}
+ })))
+ if(path==='/api/users'){
+  const ids=mine.filter(id=>conf(id)&&(!u.searchParams.get('app')||u.searchParams.get('app')===id))
+  if(!ids.length) return send(res,503,{error:'No application is connected for this view yet.'})
+  const lists=await Promise.all(ids.map(async id=>(await call(id,'/users?q='+encodeURIComponent(u.searchParams.get('q')||''))).map(x=>({...x,app:id}))))
+  return send(res,200,lists.flat())
+ }
+ const m=path.match(/^\/api\/apps\/([\w-]+)\/users\/([^/]+)\/(suspend|restore)$/)
+ if(m&&req.method==='POST'){
+  const [,id,user,action]=m
+  if(!mine.includes(id)) return send(res,403,{error:'You cannot manage this application.'})
+  if(!conf(id)) return send(res,503,{error:'Application not connected.'})
+  await call(id,`/users/${user}/${action}`,'POST')
+  record(me.email,`${action} user ${decodeURIComponent(user)} in ${id}`)
+  return send(res,200,{ok:true})
+ }
+ send(res,404,{error:'Not found'})
 }
-
-async function start() {
-  if (!process.env.MONGODB_URI) throw new Error('Set MONGODB_URI in Render.');
-  const secretPath = process.env.FIREBASE_SERVICE_ACCOUNT_PATH || '/etc/secrets/firebase-admin.json';
-  const serviceAccount = JSON.parse(fs.readFileSync(secretPath, 'utf8'));
-  if (!serviceAccount.project_id || !serviceAccount.private_key || !serviceAccount.client_email) throw new Error('The Firebase service account file is incomplete.');
-  const allowedOrigins = originList(process.env.CLIENT_ORIGINS);
-  initializeApp({ credential: cert(serviceAccount) });
-  const client = new MongoClient(process.env.MONGODB_URI, { serverSelectionTimeoutMS: 10000, maxPoolSize: 20 });
-  await client.connect();
-  const db = client.db(process.env.MONGODB_DB || 'lolan');
-  await featureIndexes(db);
-  await ensureIndexes(db); // Fail closed if identity/message uniqueness is unavailable.
-  const service = createService({ db, auth: getAuth(), allowedOrigins });
-  const port = Number(process.env.PORT || 10000);
-  service.server.listen(port, '0.0.0.0', () => console.log(`LOLAN chat service ready on port ${port}`));
-  let shuttingDown = false;
-  const shutdown = async () => {
-    if (shuttingDown) return; shuttingDown = true;
-    const timer = setTimeout(() => process.exit(1), 10000); timer.unref();
-    await service.close(); await client.close(); clearTimeout(timer);
-  };
-  process.on('SIGTERM', shutdown); process.on('SIGINT', shutdown);
-}
-
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  start().catch(error => {
-    console.error('Startup failed. Check MongoDB access, CLIENT_ORIGINS and the Firebase secret file.', { name: error.name, code: error.code || 'configuration' });
-    process.exit(1);
-  });
-}
-
-// Admin endpoints used only by VENO DASHBOARD.
-function installVeno({ app, db, auth, features, sessions }) {
-  const users = db.collection('users'), messages = db.collection('messages');
-  const chats = db.collection('chats'), signals = db.collection('signals');
-  const key = process.env.VENO_ADMIN_KEY || '';
-  const hash = v => createHash('sha256').update(String(v)).digest();
-  const since = days => ({ createdAt: { $gt: new Date(Date.now() - days * 86400000) } });
-
-  app.use('/veno', (req, res, next) => {
-    if (key.length < 32 || !timingSafeEqual(hash(req.get('x-veno-key') || ''), hash(key))) return res.status(401).json({ error: 'Not allowed.' });
-    next();
-  });
-
-  const stats = async () => ({
-    users: await users.countDocuments(),
-    active: (await messages.aggregate([{ $match: since(7) }, { $group: { _id: '$senderId' } }, { $count: 'n' }]).toArray())[0]?.n || 0,
-    activity: await messages.countDocuments(since(1))
-  });
-  app.get('/veno/stats', async (req, res) => res.json(await stats()));
-
-  app.get('/veno/users', async (req, res) => {
-    const q = String(req.query.q || '').slice(0, 40).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const filter = q ? { $or: [{ username: { $regex: q, $options: 'i' } }, { name: { $regex: q, $options: 'i' } }] } : {};
-    const found = await users.find(filter).sort({ createdAt: -1 }).limit(100).toArray();
-    const records = found.length ? (await auth.getUsers(found.map(u => ({ uid: u._id })))).users : [];
-    const byId = new Map(records.map(r => [r.uid, r]));
-    res.json(found.map(u => {
-      const r = byId.get(u._id);
-      return { id: u._id, name: u.name, email: r?.email || r?.phoneNumber || `@${u.username}`, status: r?.disabled ? 'suspended' : 'active',
-        createdAt: u.createdAt, lastActive: r?.metadata?.lastRefreshTime || r?.metadata?.lastSignInTime || null, reports: null };
-    }));
-  });
-
-  app.post('/veno/users/:id/:action', async (req, res) => {
-    const { id: uid, action } = req.params;
-    if (!['suspend', 'restore'].includes(action)) return res.status(404).json({ error: 'Unknown action.' });
-    await auth.updateUser(uid, { disabled: action === 'suspend' });
-    if (action === 'suspend') {
-      await auth.revokeRefreshTokens(uid);
-      for (const socket of sessions.get(uid) || []) socket.close(4001, 'Account suspended');
-    }
-    res.json({ ok: true });
-  });
-
-  app.post('/veno/notifications', async (req, res) => {
-    const title = String(req.body?.title || '').slice(0, 80), body = String(req.body?.message || '').slice(0, 300);
-    if (!title || !body) return res.status(422).json({ error: 'Title and message are required.' });
-    let ids = Array.isArray(req.body.userIds) ? req.body.userIds.map(String) : [];
-    if (!ids.length) ids = (await users.find({}, { projection: { _id: 1 } }).toArray()).map(u => u._id);
-    for (let i = 0; i < ids.length; i += 100) await features.push(ids.slice(i, i + 100), { title, body, path: '/#/chats' });
-    res.json({ ok: true });
-  });
-
-  app.get('/veno/data/:section', async (req, res) => {
-    const { section } = req.params;
-    if (section === 'statistics') return res.json([await stats()]);
-    if (section === 'groups-and-communities') {
-      const list = await chats.find({ kind: { $ne: 'direct' } }).sort({ updatedAt: -1 }).limit(100).toArray();
-      return res.json(list.map(c => ({ name: c.name || 'Unnamed', type: c.kind, members: c.memberIds.length, updated: c.updatedAt })));
-    }
-    if (section === 'signals') {
-      const list = await signals.find({ expiresAt: { $gt: new Date() } }).limit(100).toArray();
-      return res.json(list.map(s => ({ id: String(s._id), owner: s.ownerId, views: s.seenBy?.length || 0, expires: s.expiresAt })));
-    }
-    if (section === 'account-activity') {
-      const list = await users.find().sort({ updatedAt: -1 }).limit(50).toArray();
-      return res.json(list.map(u => ({ username: u.username, joined: u.createdAt, profileUpdated: u.updatedAt })));
-    }
-    res.status(404).json({ error: 'Section not available.' });
-  });
-}
+http.createServer((q,r)=>handle(q,r).catch(e=>{console.error(e.message);send(r,502,{error:'The request failed. Check the server logs.'})})).listen(env.PORT||3000)
