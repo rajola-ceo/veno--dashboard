@@ -119,3 +119,4 @@ async function handle(req,res){
  }
  send(res,404,{error:'Not found'})
 }
+http.createServer((q,r)=>handle(q,r).catch(e=>{console.error(e.message);send(r,502,{error:'The request failed. Check the server logs.'})})).listen(env.PORT||3000)
