@@ -1,7 +1,12 @@
 import http from 'node:http'
 import crypto from 'node:crypto'
 import {readFileSync} from 'node:fs'
-const env=process.env, SECRET=env.SESSION_SECRET, ADMINS=JSON.parse(env.ADMINS||'[]')
+const env=process.env, SECRET=env.SESSION_SECRET||crypto.randomBytes(32).toString('hex'), ADMINS=JSON.parse(env.ADMINS||'[]')
+if(!env.ADMINS){
+ const password=crypto.randomBytes(12).toString('base64url')
+ ADMINS.push({email:'admin@veno.local',password,apps:['*']})
+ console.log(`Sign in with admin@veno.local and this temporary password: ${password}`)
+}
 if(!SECRET||SECRET.length<32) throw new Error('SESSION_SECRET must be at least 32 characters')
 if(!ADMINS.length||ADMINS.some(a=>!a.email||!a.password||a.password.length<12||!Array.isArray(a.apps))) throw new Error('ADMINS needs email, password (12+ characters) and apps')
 const page=readFileSync(new URL('./index.html',import.meta.url))
